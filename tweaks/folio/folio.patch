@@ -168,7 +168,7 @@ index c13b055..7fc492b 100644
 +    }
  }
 diff --git a/src/FolderPane.qml b/src/FolderPane.qml
-index 113687a..028f96b 100644
+index 113687a..b8af379 100644
 --- a/src/FolderPane.qml
 +++ b/src/FolderPane.qml
 @@ -106,6 +106,7 @@ FocusScope {
@@ -234,7 +234,24 @@ index 113687a..028f96b 100644
              if (dialogLoader.item && dialogLoader.item.creating)
                  dialogLoader.item.close()
          }
-@@ -480,6 +498,7 @@ FocusScope {
+@@ -358,6 +376,16 @@ FocusScope {
+ 
+     Connections {
+         target: fileOps
++        function onTrashUnsupported(paths) {
++            const items = Array.from(paths)
++            if (!items.length) return
++            const names = items.slice(0, 3).map(path => path.split("/").pop().replace(/[\r\n]/g, " ").slice(0, 60))
++            const label = (items.length > 1 ? qsTr("Items: %1").arg(items.length) + "\n" : "")
++                        + names.join("\n") + (items.length > 3 ? "\n…" : "")
++            pane.openConfirm(qsTr("Trash unavailable"),
++                             qsTr("Delete permanently without using the trash? This cannot be undone.") + "\n\n" + label,
++                             qsTr("Delete"), () => fileOps.deleteForever(items), true)
++        }
+         // A pinned folder's pin, or a folder hidden from Home, follows it
+         // through a rename, and through undoing and redoing one.
+         function onRenamed(from, to) { places.renamed(from, to) }
+@@ -480,6 +508,7 @@ FocusScope {
          function onNewFolderRequested(folder) { pane.openNewFolder(folder) }
          function onDeleteRequested(paths) { pane.confirmDelete(paths) }
          function onEmptyTrashRequested() { pane.emptyTrash() }
@@ -242,7 +259,7 @@ index 113687a..028f96b 100644
          function onPinRequested(path) { pane.togglePin(path) }
          function onBurnRequested(path, drive) { pane.confirmBurn(path, drive) }
          function onOpenWithRequested(path, mime) { pane.openOpenWith(path, mime) }
-@@ -487,6 +506,7 @@ FocusScope {
+@@ -487,6 +516,7 @@ FocusScope {
  
      ColumnLayout {
          anchors.fill: parent
@@ -250,7 +267,7 @@ index 113687a..028f96b 100644
          spacing: 0
  
          // Room for the path bar, which is drawn on top so it can reach over
-@@ -917,11 +937,22 @@ FocusScope {
+@@ -917,11 +947,22 @@ FocusScope {
          }
      }
  
@@ -1029,10 +1046,58 @@ index 513eb7f..88709fe 100644
      // hand out. The caller closes it.
      virtual QString open(const Disk &disk, int *fd) = 0;
 diff --git a/src/fileops.cpp b/src/fileops.cpp
-index 3b95872..62782b7 100644
+index 3b95872..a7048b3 100644
 --- a/src/fileops.cpp
 +++ b/src/fileops.cpp
-@@ -2859,6 +2859,18 @@ void FileOps::openWith(const QString &path, const QString &appId) {
+@@ -1309,6 +1309,7 @@ struct Outcome {
+     QList<FileOps::Step> steps;
+     // Undoing, how many changes are left that weren't undone.
+     qsizetype left = 0;
++    QStringList unsupported;
+ };
+ }
+ 
+@@ -1808,8 +1809,11 @@ void FileOps::trash(const QStringList &paths) {
+         eachOutermost(paths, job, [&](const QString &path) {
+             QString why;
+             // In the trash, but not found there, it can't be undone.
+-            if (const QString trashed = trashOne(path, &why); !trashed.isEmpty())
++            bool unsupported = false;
++            if (const QString trashed = trashOne(path, &why, &unsupported); !trashed.isEmpty())
+                 result.steps << identified({true, path, trashed});
++            else if (unsupported)
++                result.unsupported << path;
+             else if (!why.isEmpty())
+                 result.failures << tr("%1 (%2)").arg(QFileInfo(path).fileName(), why);
+         });
+@@ -1818,6 +1822,8 @@ void FileOps::trash(const QStringList &paths) {
+     auto done = [this, name = QFileInfo(paths.first()).fileName()](const Outcome &result, const Job &job) {
+         if (!result.steps.isEmpty())
+             remember({Trashing, name, int(result.steps.size()), result.steps});
++        if (!job.cancelled && !result.unsupported.isEmpty())
++            emit trashUnsupported(result.unsupported);
+         if (!result.failures.isEmpty())
+             emit failed(tr("Couldn't move to the trash: %1").arg(QLocale().createSeparatedList(result.failures)));
+         else if (job.cancelled)
+@@ -1873,7 +1879,7 @@ QString FileOps::trashedSince(const QString &original, const QStringList &before
+ // the same time, then goes in, as the freedesktop Trash spec has it. Other
+ // drives' trash folders, with their own rules, are GIO's to fill, and the
+ // item is looked for there once it's gone.
+-QString FileOps::trashOne(const QString &path, QString *error) {
++QString FileOps::trashOne(const QString &path, QString *error, bool *unsupported) {
+     const QFileInfo item(path);
+     const QString trash = homeTrash();
+     if (!taken(path)) {
+@@ -1915,6 +1921,8 @@ QString FileOps::trashOne(const QString &path, QString *error) {
+     const bool trashed = g_file_trash(file, nullptr, &problem);
+     g_object_unref(file);
+     if (!trashed) {
++        if (unsupported)
++            *unsupported = g_error_matches(problem, G_IO_ERROR, G_IO_ERROR_NOT_SUPPORTED);
+         *error = problem ? QString::fromUtf8(problem->message) : QString();
+         if (problem)
+             g_error_free(problem);
+@@ -2859,6 +2867,18 @@ void FileOps::openWith(const QString &path, const QString &appId) {
          emit failed(problem);
  }
  
@@ -1051,7 +1116,7 @@ index 3b95872..62782b7 100644
  void FileOps::setDefaultApp(const QString &path, const QString &appId) {
      GDesktopAppInfo *app = g_desktop_app_info_new(appId.toUtf8().constData());
      if (!app)
-@@ -2872,8 +2884,10 @@ void FileOps::setDefaultApp(const QString &path, const QString &appId) {
+@@ -2872,8 +2892,10 @@ void FileOps::setDefaultApp(const QString &path, const QString &appId) {
          emit failed(tr("Couldn't make %1 the default app for %2: %3")
                          .arg(QString::fromUtf8(g_app_info_get_name(G_APP_INFO(app))), QMimeDatabase().mimeTypeForName(mime).comment(),
                               QString::fromUtf8(error ? error->message : "")));
@@ -1064,7 +1129,7 @@ index 3b95872..62782b7 100644
          g_error_free(error);
      g_free(type);
 diff --git a/src/fileops.h b/src/fileops.h
-index c115212..8f2664b 100644
+index c115212..2573291 100644
 --- a/src/fileops.h
 +++ b/src/fileops.h
 @@ -191,6 +191,7 @@ public:
@@ -1075,10 +1140,20 @@ index c115212..8f2664b 100644
      Q_INVOKABLE void setDefaultApp(const QString &path, const QString &appId);
      Q_INVOKABLE void openTerminal(const QString &folder);
  
-@@ -334,6 +335,7 @@ public:
+@@ -301,7 +302,7 @@ public:
+     static QString restoreOne(const QString &trashedPath, QString *error, Job *job = nullptr);
+     // Moves one item to the trash; returns where it is there, or empty with
+     // `error` saying why, or with no error when it went but can't be found.
+-    static QString trashOne(const QString &path, QString *error);
++    static QString trashOne(const QString &path, QString *error, bool *unsupported = nullptr);
+     // The items in the trash that came from `original`, and of them, which
+     // newest isn't among `before`: where GIO just put it.
+     static QStringList trashedFrom(const QString &original);
+@@ -334,6 +335,8 @@ public:
                                  QList<Step> *steps = nullptr);
  
  signals:
++    void trashUnsupported(const QStringList &paths);
 +    void defaultAppChanged(const QString &mime);
      void busyChanged();
      void progressChanged();
@@ -1138,7 +1213,7 @@ index f8f4d44..da0cf36 100644
    "Clear Recents": "Clear Recents",
    "Clear queue": "Clear queue",
 diff --git a/src/i18n/ru.json b/src/i18n/ru.json
-index 0d7ec53..d525640 100644
+index 0d7ec53..3e44208 100644
 --- a/src/i18n/ru.json
 +++ b/src/i18n/ru.json
 @@ -1,4 +1,26 @@
@@ -1191,7 +1266,17 @@ index 0d7ec53..d525640 100644
    "Choose": "Выбрать",
    "Clear Recents": "Очистить недавние",
    "Clear queue": "Очистить очередь",
-@@ -433,6 +462,10 @@
+@@ -176,6 +205,9 @@
+   "Couldn't unmount %1: %2": "Не удалось размонтировать %1: %2",
+   "Created": "Создано",
+   "Cut": "Вырезать",
++  "Trash unavailable": "Корзина недоступна",
++  "Items: %1": "Объектов: %1",
++  "Delete permanently without using the trash? This cannot be undone.": "Удалить без корзины? Это действие нельзя отменить.",
+   "Delete": "Удалить",
+   "Delete for good?": "Удалить безвозвратно?",
+   "Delete permanently (asks first)": "Удалить безвозвратно (с запросом подтверждения)",
+@@ -433,6 +465,10 @@
    "Reload": "Обновить",
    "Remember the password in the keyring": "Запомнить пароль в связке ключей",
    "Remove from the sidebar": "Убрать с боковой панели",
