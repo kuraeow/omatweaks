@@ -88,7 +88,7 @@ syncOwner = function(active, changed)
         or not active.workspace or active.workspace.id ~= id or active.floating
         or active.workspace.fullscreen_window then return end
     tag(old, "+" .. marker .. "maximized")
-    minimize(old, tostring(id), "background")
+    minimize(old, tostring(id), "background", {cover = active})
   end, {type="oneshot", timeout=1})
 end
 hl.on("config.reloaded", function() syncOwner() end)

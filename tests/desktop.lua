@@ -406,8 +406,25 @@ do
   timers[1]()
   timers[300]()
   assert(not o.has_tag(chat, preparing))
-  hl.dsp.window.resize = nil
   hl.timer, hl.plugin = oldTimer, oldPlugin
+  -- A lone tile covers a maximized float. Hiding that tile should expose
+  -- the float, but hiding the float afterwards must not bring the tile back.
+  local getWindow, getActive = hl.get_window, hl.get_active_window
+  windows = {browser, chat}
+  hl.get_window = function(selector)
+    for _, w in ipairs(windows) do if selector == "address:" .. w.address then return w end end
+  end
+  hl.get_active_window = function()
+    for _, w in ipairs(windows) do if w.active and w.workspace == ws then return w end end
+  end
+  chat.fullscreen = 0
+  switch.hide(chat.address)
+  assert(chat.workspace == hidden and browser.workspace == ws and browser.fullscreen == 1)
+  assert(o.has_tag(chat, "kuraeow-desktop-manual"))
+  switch.hide(browser.address)
+  assert(chat.workspace == hidden and browser.workspace == hidden)
+  hl.get_window, hl.get_active_window = getWindow, getActive
+  hl.dsp.window.resize = nil
   hl.dsp.window.tag, o.has_tag, hl.dsp.window.fullscreen = oldTag, oldHas, oldFull
 end
 

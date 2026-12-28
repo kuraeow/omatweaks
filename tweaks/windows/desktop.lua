@@ -111,6 +111,8 @@ end
 -- The move event already names the hidden workspace, but geometry still
 -- describes the old split. Keep a snapshot until the window leaves the dock.
 local slots, batch_order = {}, {}
+-- Only follow an actual displacement, never an arbitrary minimized client.
+local underneath = {}
 -- Compare outer edges. Clients in the same row can have different title bars.
 local function frame(w, box)
   if o.has_tag(w, "omarchy-titlebar") and hl.plugin and hl.plugin.hyprbars
@@ -144,7 +146,9 @@ local function remember(w)
 end
 
 hl.on("window.close", function(w)
-  if w and w.stable_id then slots[w.stable_id], batch_order[w.stable_id] = nil, nil end
+  if w and w.stable_id then
+    slots[w.stable_id], batch_order[w.stable_id], underneath[w.stable_id] = nil, nil, nil
+  end
 end)
 
 local function union(a, b)
@@ -435,6 +439,10 @@ end)
 hl.on("window.move_to_workspace", function(w, dest)
   if not w or not dest then return end
   if dest.name == hidden then remember(w); return end
+  -- Once visible again the window no longer belongs to its old cover.
+  for cover, previous in pairs(underneath) do
+    if previous == w.stable_id then underneath[cover] = nil end
+  end
   slots[w.stable_id], batch_order[w.stable_id] = nil, nil
   -- "overlay" is the legacy marker on windows parked before an upgrade.
   if not (o.has_tag(w, marker .. "member") or o.has_tag(w, marker .. "manual")
@@ -498,6 +506,9 @@ local function minimize(w, id, kind, opts)
   tag(w, "+" .. marker .. kind)
   if opts.focused then tag(w, "+" .. marker .. "focused") end
   if opts.batch and opts.batch[w.address] then tag(w, "+" .. opts.batch[w.address]) end
+  if opts.cover and opts.cover.stable_id and w.stable_id and mode then
+    underneath[opts.cover.stable_id] = w.stable_id
+  end
   local fullWidth, fullHeight, fullX, fullY
   -- Only one window can own fullscreen on the shared hidden workspace.
   if (w.fullscreen or 0) > 0 then
@@ -549,7 +560,19 @@ function M.hide(address)
       end
     end
   end
+  local previous = underneath[w.stable_id]
+  if w.stable_id then underneath[w.stable_id] = nil end
+  local reveal = previous and w.active and (liveMode(w) or not w.floating)
   minimize(w, id, "manual", {nextFocus = next_focus})
+  if reveal and w.workspace and w.workspace.name == hidden and #candidates(id, false) == 0 then
+    for _, other in ipairs(candidates(id, true)) do
+      if other.stable_id == previous and other.workspace.name == hidden
+          and o.has_tag(other, marker .. "background") and savedMode(other) then
+        M.restore(other, id)
+        return
+      end
+    end
+  end
   local current = hl.get_active_window()
   if not current or not current.workspace or current.workspace.name == hidden then
     hl.dispatch(hl.dsp.focus({ workspace = id }))
@@ -622,7 +645,7 @@ local function prepareWorkspace(w, id, windows, needsMode, batch)
   for _, other in ipairs(windows) do
     if not other.pinned and other.address ~= w.address and liveMode(other) then
       if other.floating or (needsMode and count == 1 and not toTile) then
-        minimize(other, id, "background", {batch = batch, nextFocus = not returning and w or nil})
+        minimize(other, id, "background", {batch = batch, cover = w, nextFocus = not returning and w or nil})
       elseif mosaic or needsMode then
         local mode = liveMode(other)
         hl.dispatch(hl.dsp.window.fullscreen({ mode = mode, action = "unset", window = other }))
