@@ -731,6 +731,35 @@ do
     assert(not fs)
   end
 
+  -- A fullscreen viewer temporarily replaces a maximized float.
+  local getWorkspace, timer, oldTag, hasTag = hl.get_active_workspace, hl.timer, hl.dsp.window.tag, o.has_tag
+  for _, scenario in ipairs({"close", "parked", "replaced", "switched", "manual"}) do
+    local desk = {id=2, name="2", active=true}
+    local owner, app, viewer = window("owner",2,true), window("app",1,true), window("viewer",0,true)
+    windows = {owner, app, viewer}
+    for _, w in ipairs(windows) do w.workspace, w.stable_id = desk, w.address end
+    hl.get_active_workspace = function() return desk end
+    hl.get_active_window = function() return app end
+    hl.dsp.window.tag = function(a) a.window.mark = a.tag:sub(2) end
+    o.has_tag = function(w, key) return w.mark == key end
+    hl.timer = function(fn) pending = fn end
+    fs, focused, pending = nil, nil, nil
+    desk.fullscreen_window, owner.fullscreen = owner, 1
+    handlers["window.open_early"](viewer)
+    desk.fullscreen_window, viewer.fullscreen, owner.fullscreen = viewer, 2, 0
+    afterOpen(viewer)
+    desk.fullscreen_window, viewer.mapped = nil, false
+    handlers["window.close"](viewer)
+    if scenario == "parked" then owner.workspace = hidden end
+    if scenario == "replaced" then desk.fullscreen_window = app end
+    if scenario == "switched" then hl.get_active_workspace = function() return ws end end
+    if scenario == "manual" then owner.mark = nil end
+    pending()
+    assert(fs == (scenario == "close" and owner or nil), scenario)
+    assert(focused == (scenario == "close" and app or nil), scenario)
+  end
+  hl.get_active_workspace, hl.timer, hl.dsp.window.tag, o.has_tag = getWorkspace, timer, oldTag, hasTag
+
   -- A popup keeps its requested rectangle and stacks above the owner.
   local plugin, dsp = hl.plugin, hl.dsp.window
   local resize, move, raise = dsp.resize, dsp.move, dsp.alter_zorder

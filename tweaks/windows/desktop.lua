@@ -172,12 +172,6 @@ local function remember(w)
   if next(old) then slots[w.stable_id] = { id = id, box = bounds(w), peers = old } end
 end
 
-hl.on("window.close", function(w)
-  if w and w.stable_id then
-    slots[w.stable_id], batch_order[w.stable_id], underneath[w.stable_id] = nil, nil, nil
-  end
-end)
-
 local function union(a, b)
   return { x = math.min(a.x, b.x), y = math.min(a.y, b.y),
     r = math.max(a.r, b.r), b = math.max(a.b, b.b) }
@@ -387,6 +381,34 @@ local function resumeMode(w, mode)
   hl.dispatch(hl.dsp.window.fullscreen({mode = mode, action = "set", window = w}))
   if liveMode(w) then M.forgetMode(w) end
 end
+
+-- A separate fullscreen viewer can take the workspace fullscreen slot
+-- without going through the dock. Restore only the owner it displaced.
+local displaced = {}
+hl.on("window.close", function(w)
+  if w and w.stable_id then
+    slots[w.stable_id], batch_order[w.stable_id], underneath[w.stable_id] = nil, nil, nil
+    local prior = displaced[w.stable_id]
+    displaced[w.stable_id] = nil
+    if not prior then return end
+    -- Let the compositor release the slot and choose the next focus first.
+    hl.timer(function()
+      local id = tostring(prior.id)
+      if workspace() ~= id or not M.isHybrid(id) then return end
+      local active = hl.get_active_window()
+      if active and (not active.workspace or active.workspace.id ~= prior.id
+          or (not active.floating and active.stable_id ~= prior.owner)) then return end
+      for _, owner in ipairs(candidates(id, false)) do
+        if owner.stable_id == prior.owner and not owner.workspace.fullscreen_window
+            and owner.floating and savedMode(owner) == "maximized" then
+          resumeMode(owner, "maximized")
+          if active and active ~= owner and active.mapped and active.floating then focus(active) end
+          return
+        end
+      end
+    end, {type = "oneshot", timeout = 1})
+  end
+end)
 
 local function manualTile(w)
   return not w.floating and o.has_tag(w, "omarchy-floating-workspace")
@@ -840,6 +862,10 @@ local function keepMaximized(w)
       or owner.workspace.id ~= prior.id or liveMode(owner) then return end
   local active = hl.get_active_window()
   if not w.floating or liveMode(w) or ws.fullscreen_window then
+    if liveMode(w) == "fullscreen" and w.stable_id and owner.stable_id
+        and prior.mode == "maximized" and owner.floating then
+      displaced[w.stable_id] = { id = prior.id, owner = owner.stable_id }
+    end
     -- A new tile can inherit maximization from the previous owner before
     -- window.open. Leave the new app's requested state alone.
     tag(owner, "+" .. marker .. prior.mode)
