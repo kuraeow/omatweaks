@@ -20,12 +20,35 @@ hl = {
 }
 local source = assert(io.popen("./tweaks/windows/desktop.sh --render switcher show-desktop smart snap"))
 local module = assert(load(source:read("*a")))
+local nativeOpens, originalOn, previousOpen = 0, hl.on, nil
+o.workspace_mode = function()
+  if not previousOpen then
+    previousOpen = handlers["window.open"]
+    hl.on("window.open", function() nativeOpens = nativeOpens + 1 end)
+  end
+end
 assert(source:close())
 module()
 local switch = o.kuraeowDesktop
 assert(not switch.isHybrid(1))
 o.workspace_mode({workspace="1",mode="floating",hybrid=true})
 assert(switch.isHybrid(1) and not switch.isHybrid(2))
+assert(hl.on == originalOn)
+do
+  local api = hl.plugin
+  hl.plugin = {kuraeow = {
+    popup_geometry = function(id) if id == "menu" then return 0,0,200,50 end end,
+    modal_parent = function(id) if id == "dialog" then return "owner" end end,
+  }}
+  for _, id in ipairs({1,2}) do
+    for _, name in ipairs({"menu","dialog","main"}) do
+      handlers["window.open"]({workspace={id=id},address=name,xwayland=true})
+    end
+    assert(nativeOpens == (id == 1 and 1 or 4))
+  end
+  hl.plugin = api
+  handlers["window.open"] = previousOpen
+end
 local headerStates = {}
 switch.syncHeaders = function(id, enabled) headerStates[id] = enabled end
 for _, mode in ipairs({"floating", "scrolling", "dwindle"}) do
@@ -891,6 +914,30 @@ do
     for _, w in ipairs(windows) do w.active = w == current end
   end
   hl.dsp.window.alter_zorder = function(args) table.insert(order, args.window.address) end
+  local oldPlugin = hl.plugin
+  hl.plugin = {kuraeow = {
+    modal_parent = function(id)
+      if id == dialog.address then return target.address end
+      if id == extra.address then return dialog.address end
+    end,
+  }}
+  switch.restore(target, "1")
+  assert(current == extra and dialog.workspace == ws and extra.workspace == ws)
+  local oldWindows = hl.get_workspace_windows
+  hl.get_workspace_windows = function() return windows end
+  hl.timer = function(fn) pending = fn end
+  hl.dsp.focus({window=target})
+  handlers["window.active"](target)
+  pending()
+  assert(current == extra)
+  hl.dsp.focus({window=target})
+  handlers["window.active"](target)
+  hl.dsp.focus({window=other})
+  pending()
+  assert(current == other) -- a later focus change wins
+  hl.get_workspace_windows, hl.timer = oldWindows, noop
+  order = {}
+  hl.plugin = oldPlugin
   switch.hide("manual")
   switch.restore(target,"1")
   assert(o.has_tag(manual,"kuraeow-desktop-manual"))

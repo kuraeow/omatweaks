@@ -1,9 +1,43 @@
+local function modalTarget(w, id, windows)
+  -- A blocked parent cannot accept input until its modal child closes.
+  -- Redirect to the innermost visible dialog before hiding any overlays.
+  local target, seen = w, {}
+  while not seen[target.address] do
+    seen[target.address] = true
+    local child
+    for _, other in ipairs(windows) do
+      if other.mapped and not other.hidden and other.workspace and tostring(other.workspace.id) == id
+          and modalParent(other) == target.address then child = other; break end
+    end
+    if not child then break end
+    target = child
+  end
+  return target
+end
+
+-- Focus can move back to the blocked parent while XWayland finishes a
+-- click or the dock restores a group. Recheck once after the dispatch.
+syncModal = function(w)
+  local ws = w and w.workspace
+  if not ws or ws.special or not M.isHybrid(ws.id) or not hl.plugin
+      or not hl.plugin.kuraeow or not hl.plugin.kuraeow.modal_parent then return end
+  local id = tostring(ws.id)
+  hl.timer(function()
+    if not w.mapped or not w.active or not w.workspace or tostring(w.workspace.id) ~= id
+        or not M.isHybrid(id) or workspace() ~= id then return end
+    local target = modalTarget(w, id, hl.get_workspace_windows(id))
+    if target ~= w then focus(target) end
+  end, {type = "oneshot", timeout = 1})
+end
+
 uncover = function(w, id, windows, batch)
+  local target = modalTarget(w, id, windows)
+  if target ~= w then focus(target); return end
   batch = batch or backgroundBatch(windows)
   local tile = bounds(w)
   for _, other in ipairs(windows) do
     if other.address ~= w.address and other.floating and not other.pinned and other.mapped and not other.hidden
-        and other.class ~= "folio-chooser"
+        and other.class ~= "folio-chooser" and not popup(other)
         and ((w.fullscreen or 0) == 0 or other.allowed_over_fullscreen)
         and other.workspace and tostring(other.workspace.id) == id then
       local box = bounds(other)

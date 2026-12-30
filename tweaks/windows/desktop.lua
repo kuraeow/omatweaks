@@ -3,7 +3,7 @@
 local M = {}
 -- A saved Hybrid workspace is a valid Omarchy floating spec with one
 -- additional field. Native choices (including Super+L) clear the opt-in.
-local syncOwner
+local syncOwner, syncModal
 local hybrids, explicit, defaultHybrid = {}, {}, false
 function M.hybridWorkspaces()
   return pairs(hybrids)
@@ -36,7 +36,34 @@ end
 -- outside the visible bar. Explicit native choices override inheritance.
 hl.on("workspace.created", function(ws) syncHybrid(tonumber(ws.id)) end)
 require("default.hypr.workspace-modes")
+local function popup(w)
+  local api = hl.plugin and hl.plugin.kuraeow
+  if w.xwayland and api and api.popup_geometry then return api.popup_geometry(w.address) end
+end
+
+local function modalParent(w)
+  local api = hl.plugin and hl.plugin.kuraeow
+  if api and api.modal_parent then return api.modal_parent(w.address) end
+end
+
+-- Omarchy registers its workspace watchers lazily on the first mode.
+-- Filter only that registration, leaving other listeners and native modes alone.
 local nativeMode = o.workspace_mode
+local function registerMode(spec)
+  local on = hl.on
+  hl.on = function(event, callback, ...)
+    if event ~= "window.open" then return on(event, callback, ...) end
+    return on(event, function(w)
+      if w and w.workspace and M.isHybrid(w.workspace.id) and (popup(w) or modalParent(w)) then return end
+      return callback(w)
+    end, ...)
+  end
+  local ok, result = pcall(nativeMode, spec)
+  hl.on = on
+  if not ok then error(result) end
+  registerMode = nativeMode
+  return result
+end
 function o.workspace_mode(spec)
   local id = tonumber(spec.workspace)
   if spec.default then
@@ -46,7 +73,7 @@ function o.workspace_mode(spec)
     explicit[id] = spec.mode == "floating" and spec.hybrid == true
     syncHybrid(id)
   end
-  return nativeMode(spec)
+  return registerMode(spec)
 end
 
 local uncover, pointerPress, startDrag, drop
@@ -87,7 +114,7 @@ local function candidates(id, include_hidden)
   local list = {}
   for _, w in ipairs(hl.get_windows()) do
     local ws = w.workspace
-    if ws and w.mapped and not w.hidden and
+    if ws and w.mapped and not w.hidden and not popup(w) and
       (tostring(ws.id) == id or (include_hidden and ws.name == hidden and o.has_tag(w, origin .. id))) then
       table.insert(list, w)
     end
@@ -496,6 +523,7 @@ local function backgroundBatch(windows)
 end
 
 local function minimize(w, id, kind, opts)
+  if popup(w) then return end
   opts = opts or {}
   local mode = liveMode(w) or savedMode(w)
   clear_marks(w)
@@ -695,7 +723,7 @@ local function activate(w, id)
 end
 
 function M.restore(w, id)
-  if not w or not w.workspace or workspace() ~= id then return end
+  if not w or not w.workspace or workspace() ~= id or popup(w) then return end
   if w.workspace.name == hidden or tostring(w.workspace.id) == id then
     activate(w, id)
   else
@@ -708,6 +736,7 @@ end
 -- Wait until focus settles: opening it can briefly focus a different client.
 hl.on("window.active", function(w)
   if syncOwner then syncOwner(w) end
+  if syncModal then syncModal(w) end
   if not w or not w.workspace or w.workspace.name ~= hidden then return end
   hl.timer(function()
     if not w.mapped or not w.active or not w.workspace or w.workspace.name ~= hidden then return end
@@ -774,12 +803,8 @@ hl.on("window.open_early", function(w)
   local ws = w and w.workspace
   local owner = ws and ws.fullscreen_window
   if not ws or not ws.active or ws.special or not M.isHybrid(ws.id) then return end
-  local plugin = hl.plugin and hl.plugin.kuraeow
-  local popup
-  if w.xwayland and plugin and plugin.popup_geometry then
-    local x, y, width, height = plugin.popup_geometry(w.address)
-    if x then popup = { x = x, y = y, width = width, height = height } end
-  end
+  local x, y, width, height = popup(w)
+  local popup = x and { x = x, y = y, width = width, height = height }
   local mode = owner and owner.address ~= w.address and liveMode(owner)
   if mode or popup then
     opening[w.address] = { owner = owner, id = ws.id, mode = mode, popup = popup }
@@ -804,6 +829,8 @@ local function keepMaximized(w)
         and owner.workspace.id == prior.id and not ws.fullscreen_window then
       resumeMode(owner, prior.mode)
     end
+    -- X11 menus can reuse an unmapped surface from an older session.
+    if w.tags and o.has_tag(w, marker .. "parking") then clear_marks(w) end
     resize(w, popup.width, popup.height)
     hl.dispatch(hl.dsp.window.move({ window = w, x = popup.x, y = popup.y, relative = false }))
     hl.dispatch(hl.dsp.window.alter_zorder({ window = w, mode = "top" }))

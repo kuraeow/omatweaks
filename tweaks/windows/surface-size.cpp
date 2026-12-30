@@ -47,6 +47,18 @@ static int surfaceSize(lua_State* L) {
     return 2;
 }
 
+// Both X11 and Wayland expose the modal relationship through the backend.
+static int modalParent(lua_State* L) {
+    auto w = findWindow(L);
+    if (!w || !w->backend().traits().modal)
+        return 0;
+    auto parent = w->backend().parent();
+    if (!parent || parent == w)
+        return 0;
+    lua_pushfstring(L, "%p", static_cast<void*>(parent.get()));
+    return 1;
+}
+
 // Read the client request before floating workspace placement overwrites it.
 static int popupGeometry(lua_State* L) {
     auto w = findWindow(L);
@@ -72,6 +84,8 @@ APICALL EXPORT PLUGIN_DESCRIPTION_INFO PLUGIN_INIT(HANDLE handle) {
         throw std::runtime_error("Cannot register window_at");
     if (!HyprlandAPI::addLuaFunction(handle, "kuraeow", "popup_geometry", popupGeometry))
         throw std::runtime_error("Cannot register popup_geometry");
+    if (!HyprlandAPI::addLuaFunction(handle, "kuraeow", "modal_parent", modalParent))
+        throw std::runtime_error("Cannot register modal_parent");
     return {"kuraeow-surface-size", "Read committed surface dimensions", "kuraeow", "1.0"};
 }
 APICALL EXPORT void PLUGIN_EXIT() {}
