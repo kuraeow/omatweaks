@@ -31,6 +31,7 @@ def targets(keys):
         paths.extend([HYPR / "hyprland.lua", HYPR / "kuraeow-titlebars.lua"])
     if "folio" in keys:
         paths.extend([HOME / ".local/lib/omatweaks/folio-login.py", HOME / ".local/bin/folio", HOME / ".local/share/applications/folio.desktop",
+                      Path(os.environ.get("XDG_DATA_HOME") or HOME / ".local/share") / "dbus-1/services/org.freedesktop.FileManager1.service",
                       LOGIN, STATE / "folio/installed.sha256", STATE / "folio/installed.patch"])
     if "reminders" in keys:
         paths.extend([HOME / ".local/lib/kuraeow.reminders/remind.py", CONFIG / "systemd/user" / UNIT,
