@@ -19,6 +19,12 @@ target="$HOME/.local/bin/folio"
 helper="$HOME/.local/lib/omatweaks/folio-login.py"
 state="$HOME/.local/state/kuraeow.dock/folio"
 login="${XDG_CONFIG_HOME:-$HOME/.config}/autostart/kuraeow-folio-mount.desktop"
+unit=omatweaks-mtp.service
+service="${XDG_CONFIG_HOME:-$HOME/.config}/systemd/user/$unit"
+if [[ -L "$service" ]] || { [[ -e "$service" ]] && ! cmp -s "$service" "$here/$unit"; }; then
+  echo "Не буду перезаписывать чужой файл $service." >&2
+  exit 1
+fi
 login_entry() {
   sed "s|^Exec=folio |Exec=\"$target\" |" "$here/folio-mount.desktop"
 }
@@ -40,9 +46,14 @@ case ${1:-} in
     "$here/folio-launchers.sh" --remove
     if [[ -f $helper ]]; then mv "$helper" "$state/login-rule-$(date +%s%N).py"; fi
     if [[ -f $login ]]; then mv "$login" "$state/login-$(date +%s%N).desktop"; fi
+    if [[ -f "$service" ]]; then
+      systemctl --user disable --now "$unit"
+      mv "$service" "$state/mtp-$(date +%s%N).service"
+      systemctl --user daemon-reload
+    fi
     mv "$target" "$state/folio-$(date +%s%N)"
     exit 0 ;;
-  --check) owned && cmp "$helper" "$here/login-rule.py" && login_entry | cmp - "$login" && cmp "$here/folio.patch" "$state/installed.patch" && "$here/folio-launchers.sh" --check; exit $? ;;
+  --check) owned && cmp "$here/$unit" "$service" && cmp "$helper" "$here/login-rule.py" && login_entry | cmp - "$login" && cmp "$here/folio.patch" "$state/installed.patch" && "$here/folio-launchers.sh" --check; exit $? ;;
   --install) ;;
   *) echo 'Usage: ./folio.sh --install [source-dir] | --check | --check-upstream | --remove' >&2; exit 2 ;;
 esac
@@ -91,4 +102,8 @@ login_entry > "$state/login.desktop"
 desktop-file-validate "$state/login.desktop"
 install -Dm644 "$state/login.desktop" "$login"
 "$here/folio-launchers.sh" --install
+install -Dm644 "$here/$unit" "$service"
+systemctl --user daemon-reload
+systemctl --user enable "$unit"
+systemctl --user restart "$unit"
 echo "Folio установлен в $target. Откройте новое окно."

@@ -1,0 +1,12 @@
+[Unit]
+Description=Connect MTP devices for Folio
+PartOf=graphical-session.target
+ConditionPathExists=/usr/share/gvfs/remote-volume-monitors/mtp.monitor
+
+[Service]
+ExecStart=%h/.local/bin/folio --watch-mtp
+Restart=on-failure
+RestartSec=5s
+
+[Install]
+WantedBy=graphical-session.target

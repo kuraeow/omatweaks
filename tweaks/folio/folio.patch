@@ -109,15 +109,15 @@ index 0000000..28990b7
 +    }
 +}
 diff --git a/src/DriveMenu.qml b/src/DriveMenu.qml
-index f159c99..9851f04 100644
+index f159c99..2918974 100644
 --- a/src/DriveMenu.qml
 +++ b/src/DriveMenu.qml
-@@ -19,14 +19,14 @@ FolioMenu {
+@@ -19,21 +19,27 @@ FolioMenu {
      // beside the row.
      function show(row, near, at) {
          drive = row
 -        disk = row.path ? fileOps.driveAt(row.path) : ({})
-+        disk = row.path && row.group !== "system" && row.group !== "internal" ? fileOps.driveAt(row.path) : ({})
++        disk = row.path && !row.mtp && row.group !== "system" && row.group !== "internal" ? fileOps.driveAt(row.path) : ({})
          openAt(near, at)
          // The first entry is highlighted already, as in the folders' menu.
          currentIndex = 0
@@ -129,8 +129,9 @@ index f159c99..9851f04 100644
          onTriggered: menu.openRequested(menu.drive)
      }
      FolioMenuItem {
-@@ -34,6 +34,12 @@ FolioMenu {
-         text: menu.drive.release === "eject" ? qsTr("Eject") : qsTr("Unmount")
+         shown: !!menu.drive.release
+-        text: menu.drive.release === "eject" ? qsTr("Eject") : qsTr("Unmount")
++        text: menu.drive.mtp ? qsTr("Disconnect") : menu.drive.release === "eject" ? qsTr("Eject") : qsTr("Unmount")
          onTriggered: places.eject(menu.drive.path, menu.drive.identity)
      }
 +    FolioMenuItem {
@@ -704,7 +705,7 @@ index 1ee0c5d..28f3a30 100644
          if (problem.length > 0)
              return
 diff --git a/src/Sidebar.qml b/src/Sidebar.qml
-index 469ed84..fd11d88 100644
+index 469ed84..4fac363 100644
 --- a/src/Sidebar.qml
 +++ b/src/Sidebar.qml
 @@ -34,6 +34,10 @@ Rectangle {
@@ -834,6 +835,14 @@ index 469ed84..fd11d88 100644
                          return modelData.free < 0 ? "" : Format.free(modelData.free)
                      }
                      TapHandler {
+@@ -670,6 +723,7 @@ Rectangle {
+                                  && (driveRow.hovered || hovered || driveRow.keyed)
+                         glyph: driveRow.unmounted ? "mount" : "eject"
+                         text: driveRow.unmounted ? qsTr("Mount")
++                            : driveRow.modelData.mtp ? qsTr("Disconnect")
+                             : (driveRow.modelData.release === "eject" ? qsTr("Eject") : qsTr("Unmount"))
+                         onClicked: driveRow.unmounted
+                             ? sidebar.openDrive(driveRow.modelData)
 diff --git a/src/backend.cpp b/src/backend.cpp
 index 0f160ed..0605a58 100644
 --- a/src/backend.cpp
@@ -1046,10 +1055,87 @@ index 513eb7f..88709fe 100644
      // hand out. The caller closes it.
      virtual QString open(const Disk &disk, int *fd) = 0;
 diff --git a/src/fileops.cpp b/src/fileops.cpp
-index 3b95872..a7048b3 100644
+index 3b95872..2e7f1e3 100644
 --- a/src/fileops.cpp
 +++ b/src/fileops.cpp
-@@ -1309,6 +1309,7 @@ struct Outcome {
+@@ -252,6 +252,48 @@ static bool writeAll(int fd, const char *data, qint64 size) {
+     return true;
+ }
+ 
++static QString mtpRoot(const QString &path) {
++    static const QString prefix = QStandardPaths::writableLocation(QStandardPaths::RuntimeLocation) + "/gvfs/mtp:";
++    if (!path.startsWith(prefix)) return {};
++    const int slash = path.indexOf('/', prefix.size());
++    return slash < 0 ? path : path.left(slash);
++}
++
++// MTP has a native whole-object upload. Creating an empty FUSE file and
++// appending chunks can fail on write-only destinations. Keep GIO's default
++// no-overwrite policy and never unlink a destination on a failed upload.
++static bool uploadMtp(const QString &from, const QString &to, FileOps::Job *job, QString *error) {
++    // Keep a FUSE-backed source (e.g. SMB) readable as a path so GVfs
++    // can use its local-to-device push instead of a remote stream copy.
++    g_autoptr(GFile) source = g_vfs_get_file_for_path(g_vfs_get_local(), QFile::encodeName(from).constData());
++    g_autoptr(GFile) target = g_file_new_for_path(QFile::encodeName(to).constData());
++    g_autoptr(GCancellable) cancel = g_cancellable_new();
++    g_autoptr(GError) problem = nullptr;
++    struct Progress {
++        FileOps::Job *job;
++        GCancellable *cancel;
++        qint64 before, size;
++    } progress{job, cancel, job ? job->bytes.load() : 0, QFileInfo(from).size()};
++    if (job && job->cancelled) return false;
++    if (!g_file_has_uri_scheme(target, "mtp")) {
++        *error = QObject::tr("The drive was changed or removed.");
++        return false;
++    }
++    const bool ok = g_file_copy(source, target, G_FILE_COPY_NONE, cancel,
++        [](goffset current, goffset, gpointer data) {
++            auto &p = *static_cast<Progress *>(data);
++            if (!p.job) return;
++            // libmtp can include the packet header in its progress.
++            p.job->bytes = p.before + std::clamp<qint64>(current, 0, p.size);
++            if (p.job->cancelled) g_cancellable_cancel(p.cancel);
++        }, &progress, &problem);
++    if (ok && job) job->bytes = progress.before + progress.size;
++    if (!ok && !(job && job->cancelled))
++        *error = QObject::tr("%1 (%2)").arg(QObject::tr("Couldn't copy %1.").arg(QFileInfo(from).fileName()),
++                                           QString::fromUtf8(problem->message));
++    return ok;
++}
++
+ // Copies a file a piece at a time, so a big one can be stopped partway (and
+ // is then removed), counting what's copied. copy_file_range lets the kernel
+ // do the copying, which on btrfs shares the blocks rather than copying them;
+@@ -392,7 +434,16 @@ bool FileOps::copyRecursively(const QString &from, const QString &to, QString *e
+         return true;
+     }
+     if (!info.isDir()) {
+-        if (!copyFile(from, to, job, known && S_ISREG(was.st_mode) ? &was.st_mtim : nullptr)) {
++        if (!mtpRoot(to).isEmpty() && info.isFile()) {
++            if (!uploadMtp(from, to, job, error)) return false;
++            // A device can consume the file immediately. Never delete an
++            // original unless a move actually left a full copy at the target.
++            if (move && (!known || (job && job->cancelled) || !QFileInfo(to).isFile()
++                         || QFileInfo(to).size() != was.st_size)) {
++                *error = QObject::tr("Copied %1, but couldn't remove the original.").arg(info.fileName());
++                return false;
++            }
++        } else if (!copyFile(from, to, job, known && S_ISREG(was.st_mode) ? &was.st_mtim : nullptr)) {
+             // Stopped when asked: that's not a problem to report.
+             if (!job || !job->cancelled)
+                 *error = QObject::tr("Couldn't copy %1.").arg(info.fileName());
+@@ -896,6 +947,9 @@ void FileOps::paste(const QString &folder) {
+ }
+ 
+ bool FileOps::sameDrive(const QString &path, const QString &folder) {
++    // GVfs shares one FUSE device across unrelated mounts. A drop from
++    // another share onto a phone must copy, never move the original.
++    if (mtpRoot(path) != mtpRoot(folder)) return false;
+     // QStorageInfo follows a link, but a link is on the drive of the folder
+     // it's in, wherever it leads.
+     const QFileInfo item(path);
+@@ -1309,6 +1363,7 @@ struct Outcome {
      QList<FileOps::Step> steps;
      // Undoing, how many changes are left that weren't undone.
      qsizetype left = 0;
@@ -1057,7 +1143,7 @@ index 3b95872..a7048b3 100644
  };
  }
  
-@@ -1808,8 +1809,11 @@ void FileOps::trash(const QStringList &paths) {
+@@ -1808,8 +1863,11 @@ void FileOps::trash(const QStringList &paths) {
          eachOutermost(paths, job, [&](const QString &path) {
              QString why;
              // In the trash, but not found there, it can't be undone.
@@ -1070,7 +1156,7 @@ index 3b95872..a7048b3 100644
              else if (!why.isEmpty())
                  result.failures << tr("%1 (%2)").arg(QFileInfo(path).fileName(), why);
          });
-@@ -1818,6 +1822,8 @@ void FileOps::trash(const QStringList &paths) {
+@@ -1818,6 +1876,8 @@ void FileOps::trash(const QStringList &paths) {
      auto done = [this, name = QFileInfo(paths.first()).fileName()](const Outcome &result, const Job &job) {
          if (!result.steps.isEmpty())
              remember({Trashing, name, int(result.steps.size()), result.steps});
@@ -1079,7 +1165,7 @@ index 3b95872..a7048b3 100644
          if (!result.failures.isEmpty())
              emit failed(tr("Couldn't move to the trash: %1").arg(QLocale().createSeparatedList(result.failures)));
          else if (job.cancelled)
-@@ -1873,7 +1879,7 @@ QString FileOps::trashedSince(const QString &original, const QStringList &before
+@@ -1873,7 +1933,7 @@ QString FileOps::trashedSince(const QString &original, const QStringList &before
  // the same time, then goes in, as the freedesktop Trash spec has it. Other
  // drives' trash folders, with their own rules, are GIO's to fill, and the
  // item is looked for there once it's gone.
@@ -1088,7 +1174,7 @@ index 3b95872..a7048b3 100644
      const QFileInfo item(path);
      const QString trash = homeTrash();
      if (!taken(path)) {
-@@ -1915,6 +1921,8 @@ QString FileOps::trashOne(const QString &path, QString *error) {
+@@ -1915,6 +1975,8 @@ QString FileOps::trashOne(const QString &path, QString *error) {
      const bool trashed = g_file_trash(file, nullptr, &problem);
      g_object_unref(file);
      if (!trashed) {
@@ -1097,7 +1183,7 @@ index 3b95872..a7048b3 100644
          *error = problem ? QString::fromUtf8(problem->message) : QString();
          if (problem)
              g_error_free(problem);
-@@ -2859,6 +2867,18 @@ void FileOps::openWith(const QString &path, const QString &appId) {
+@@ -2859,6 +2921,18 @@ void FileOps::openWith(const QString &path, const QString &appId) {
          emit failed(problem);
  }
  
@@ -1116,7 +1202,7 @@ index 3b95872..a7048b3 100644
  void FileOps::setDefaultApp(const QString &path, const QString &appId) {
      GDesktopAppInfo *app = g_desktop_app_info_new(appId.toUtf8().constData());
      if (!app)
-@@ -2872,8 +2892,10 @@ void FileOps::setDefaultApp(const QString &path, const QString &appId) {
+@@ -2872,8 +2946,10 @@ void FileOps::setDefaultApp(const QString &path, const QString &appId) {
          emit failed(tr("Couldn't make %1 the default app for %2: %3")
                          .arg(QString::fromUtf8(g_app_info_get_name(G_APP_INFO(app))), QMimeDatabase().mimeTypeForName(mime).comment(),
                               QString::fromUtf8(error ? error->message : "")));
@@ -1288,7 +1374,7 @@ index 0d7ec53..3e44208 100644
    "Rename…": "Переименовать…",
    "Replace": "Заменить",
 diff --git a/src/main.cpp b/src/main.cpp
-index 7b111bc..f1a7ab5 100644
+index 7b111bc..8cb9e76 100644
 --- a/src/main.cpp
 +++ b/src/main.cpp
 @@ -1,6 +1,7 @@
@@ -1299,10 +1385,12 @@ index 7b111bc..f1a7ab5 100644
  #include <QEventLoopLocker>
  #include <QFileInfo>
  #include <QGuiApplication>
-@@ -295,6 +296,10 @@ struct Session {
+@@ -295,6 +296,12 @@ struct Session {
  };
  
  int main(int argc, char *argv[]) {
++    if (argc == 2 && std::strcmp(argv[1], "--watch-mtp") == 0)
++        return Places::watchMtp();
 +    if (argc == 2 && std::strcmp(argv[1], "--mount-at-login") == 0) {
 +        QCoreApplication app(argc, argv);
 +        return Places::mountAtLogin(QStandardPaths::writableLocation(QStandardPaths::GenericConfigLocation)) ? 0 : 1;
@@ -1311,7 +1399,7 @@ index 7b111bc..f1a7ab5 100644
      // without a display server) and detect `folio chooser`: xdg-desktop-portal
      // waits for it as the portal starts, so it mustn't wait on the portal, as
 diff --git a/src/mounter.cpp b/src/mounter.cpp
-index b1f8576..e83388d 100644
+index b1f8576..ee68aae 100644
 --- a/src/mounter.cpp
 +++ b/src/mounter.cpp
 @@ -1,6 +1,8 @@
@@ -1323,14 +1411,15 @@ index b1f8576..e83388d 100644
  #include <QPointer>
  #include <QUrl>
  #include <unistd.h>
-@@ -57,6 +59,23 @@ struct MounterCallbacks {
+@@ -57,6 +59,24 @@ struct MounterCallbacks {
          static_cast<Mounter *>(data)->setAsking(false);
      }
  
 +    // GIO can report success before the FUSE path is visible, especially
 +    // just after disconnecting. Keep the mount busy during a bounded retry.
 +    static void deliver(Mounter *self, const QString &local, int delay = 50) {
-+        if (delay <= 1000 && local.startsWith(Mounter::root() + "/smb-share:")
++        if (delay <= 1000 && (local.startsWith(Mounter::root() + "/smb-share:")
++            || local.startsWith(Mounter::root() + "/mtp:"))
 +            && !QFileInfo::exists(local)) {
 +            QTimer::singleShot(delay, self, [self, local, delay] {
 +                deliver(self, local, delay * 2);
@@ -1347,7 +1436,7 @@ index b1f8576..e83388d 100644
      static void mounted(GObject *source, GAsyncResult *result, gpointer data) {
          auto *guard = static_cast<QPointer<Mounter> *>(data);
          Mounter *self = guard->data();
-@@ -74,11 +93,7 @@ struct MounterCallbacks {
+@@ -74,11 +94,7 @@ struct MounterCallbacks {
                  // SFTP's folder can be worked out ahead of time.
                  if (local.startsWith(Mounter::root() + "/"))
                      Mounter::known()[self->m_url] = local;
@@ -1361,7 +1450,7 @@ index b1f8576..e83388d 100644
                  const bool cancelled = error && g_error_matches(error, G_IO_ERROR, G_IO_ERROR_FAILED_HANDLED);
                  const QString message = cancelled ? QString() : QString::fromUtf8(error ? error->message : "");
 diff --git a/src/places.cpp b/src/places.cpp
-index 5baccd1..c6a957c 100644
+index 5baccd1..6c7d4fd 100644
 --- a/src/places.cpp
 +++ b/src/places.cpp
 @@ -1,4 +1,6 @@
@@ -1385,7 +1474,17 @@ index 5baccd1..c6a957c 100644
  #include <QUrl>
  #include <QFileInfo>
  #include <QStandardPaths>
-@@ -64,23 +68,65 @@ FolioBookmark parseBookmarkLine(const QString &line) {
+@@ -19,6 +23,9 @@
+ #include <QtConcurrent>
+ #include <algorithm>
+ #include <memory>
++#undef signals
++#include <gio/gio.h>
++#define signals Q_SIGNALS
+ 
+ namespace {
+ 
+@@ -64,23 +71,65 @@ FolioBookmark parseBookmarkLine(const QString &line) {
      return makeBookmark(uri, space < 0 ? QString() : line.mid(space).trimmed());
  }
  
@@ -1457,10 +1556,146 @@ index 5baccd1..c6a957c 100644
      }
      return pinned;
  }
-@@ -140,9 +186,26 @@ QString volumeKeyFor(const Disk::Volume &volume) {
+@@ -138,11 +187,162 @@ QString volumeKeyFor(const Disk::Volume &volume) {
  
+ } // namespace
+ 
++// Unlike block disks, MTP devices have one GVolume and often two GMounts
++// (the GVfs mount and its shadow). Only the volume owns the device row.
++static QString mtpUri(GVolume *volume) {
++    g_autoptr(GFile) root = g_volume_get_activation_root(volume);
++    if (!root || !g_file_has_uri_scheme(root, "mtp")) return {};
++    g_autofree char *uri = g_file_get_uri(root);
++    return QString::fromUtf8(uri);
++}
++
++// Separate session process: plugging in a device works even with no Folio
++// windows. Never mount on mount-removed or volume-changed (manual disconnect).
++static void autoMountMtp(GVolumeMonitor *, GVolume *volume, gpointer) {
++    if (mtpUri(volume).isEmpty() || !g_volume_should_automount(volume) || !g_volume_can_mount(volume)) return;
++    g_autoptr(GMount) mount = g_volume_get_mount(volume);
++    if (mount) return;
++    g_volume_mount(volume, G_MOUNT_MOUNT_NONE, nullptr, nullptr,
++        [](GObject *source, GAsyncResult *result, gpointer) {
++            g_autoptr(GError) error = nullptr;
++            if (!g_volume_mount_finish(G_VOLUME(source), result, &error)
++                && !g_error_matches(error, G_IO_ERROR, G_IO_ERROR_ALREADY_MOUNTED))
++                qWarning("MTP auto-mount: %s", error->message);
++        }, nullptr);
++}
++
++int Places::watchMtp() {
++    g_autoptr(GVolumeMonitor) monitor = g_volume_monitor_get();
++    g_signal_connect(monitor, "volume-added", G_CALLBACK(autoMountMtp), nullptr);
++    // At startup GVfs may have the raw mount but not its shadow yet.
++    GList *mounts = g_volume_monitor_get_mounts(monitor);
++    GList *volumes = g_volume_monitor_get_volumes(monitor);
++    for (GList *it = volumes; it; it = it->next) {
++        auto *volume = G_VOLUME(it->data);
++        if (mtpUri(volume).isEmpty()) continue;
++        g_autoptr(GFile) root = g_volume_get_activation_root(volume);
++        bool mounted = false;
++        for (GList *m = mounts; m; m = m->next) {
++            g_autoptr(GFile) location = g_mount_get_root(G_MOUNT(m->data));
++            if (g_file_equal(root, location)) { mounted = true; break; }
++        }
++        if (!mounted) autoMountMtp(monitor, volume, nullptr);
++    }
++    g_list_free_full(mounts, g_object_unref);
++    g_list_free_full(volumes, g_object_unref);
++    g_autoptr(GMainLoop) loop = g_main_loop_new(nullptr, false);
++    g_main_loop_run(loop);
++    return 0;
++}
++
++void Places::observeMtp() {
++    auto *monitor = g_volume_monitor_get();
++    auto *debounce = new QTimer(this);
++    debounce->setSingleShot(true);
++    debounce->setInterval(80);
++    connect(debounce, &QTimer::timeout, this, &Places::refreshMtp);
++    for (auto signal : {"volume-added", "volume-removed", "volume-changed",
++                        "mount-added", "mount-removed", "mount-changed"}) {
++        g_signal_connect(monitor, signal, G_CALLBACK(+[](GVolumeMonitor *, gpointer, gpointer timer) {
++            static_cast<QTimer *>(timer)->start();
++        }), debounce);
++    }
++    connect(this, &QObject::destroyed, [monitor, debounce] {
++        g_signal_handlers_disconnect_by_data(monitor, debounce);
++        g_object_unref(monitor);
++    });
++    debounce->start();
++}
++
++void Places::refreshMtp() {
++    g_autoptr(GVolumeMonitor) monitor = g_volume_monitor_get();
++    GList *volumes = g_volume_monitor_get_volumes(monitor);
++    QVariantList rows;
++    for (GList *it = volumes; it; it = it->next) {
++        auto *volume = G_VOLUME(it->data);
++        const QString uri = mtpUri(volume);
++        if (uri.isEmpty()) continue;
++        g_autofree char *name = g_volume_get_name(volume);
++        g_autofree char *device = g_volume_get_identifier(volume, G_VOLUME_IDENTIFIER_KIND_UNIX_DEVICE);
++        g_autoptr(GMount) mount = g_volume_get_mount(volume);
++        g_autoptr(GFile) root = mount ? g_mount_get_root(mount) : nullptr;
++        g_autofree char *path = root ? g_file_get_path(root) : nullptr;
++        const QString local = QString::fromUtf8(path ? path : "");
++        const QString identity = uri + "#" + QString::fromUtf8(device ? device : "");
++        rows << QVariantMap{{"name", QString::fromUtf8(name)}, {"path", local}, {"icon", "drive"},
++                            {"group", "external"}, {"free", -1}, {"mtp", uri}, {"identity", identity},
++                            {"volume", local.isEmpty() ? uri : QString()},
++                            {"release", mount && g_mount_can_unmount(mount) ? "disconnect" : ""}};
++    }
++    g_list_free_full(volumes, g_object_unref);
++    setMtpRows(rows);
++}
++
++void Places::setMtpRows(const QVariantList &rows) {
++    if (rows == m_mtp) return;
++    const auto previous = std::exchange(m_mtp, rows);
++    for (const auto &item : previous) {
++        const auto path = item.toMap().value("path").toString();
++        if (!path.isEmpty() && !m_releasingRoots.contains(path) &&
++            std::none_of(rows.begin(), rows.end(), [&](const QVariant &r) {
++                return r.toMap().value("path") == path;
++            })) leave(path);
++    }
++    emit changed();
++}
++
++void Places::mountMtp(const QString &uri, const QString &identity) {
++    const bool present = std::any_of(m_mtp.cbegin(), m_mtp.cend(), [&](const QVariant &item) {
++        return item.toMap().value("mtp") == uri && item.toMap().value("identity") == identity;
++    });
++    if (!present) {
++        emit mounted(uri, {}, identity, {});
++        return;
++    }
++    m_mounting.insert(uri, {identity, {}});
++    emit mountingChanged();
++    auto *mounter = new Mounter(this);
++    auto finish = [this, mounter, uri, identity](const QString &path) {
++        mounter->deleteLater();
++        m_mounting.remove(uri);
++        emit mountingChanged();
++        refreshMtp();
++        const bool current = std::any_of(m_mtp.cbegin(), m_mtp.cend(), [&](const QVariant &item) {
++            return item.toMap().value("identity") == identity;
++        });
++        emit mounted(uri, current ? path : QString(), identity, {});
++    };
++    connect(mounter, &Mounter::mounted, this, finish);
++    connect(mounter, &Mounter::failed, this, [this, finish](const QString &message) {
++        finish({});
++        if (!message.isEmpty()) emit failed(message);
++    });
++    mounter->mount(uri, false);
++}
++
  Places::Places(const QString &home, QObject *parent)
      : QObject(parent), m_home(home.isEmpty() ? QDir::homePath() : home), m_realHome(home.isEmpty()) {
++    if (m_realHome) observeMtp();
 +    m_hiddenGroups = QSettings(configPath() + "/folio/devices.ini", QSettings::IniFormat).value("hidden").toStringList();
      // Drives get plugged in and folders come and go: a gentle poll keeps
      // the sidebar honest without any background service.
@@ -1484,7 +1719,7 @@ index 5baccd1..c6a957c 100644
      m_poll.setInterval(15000);
      connect(&m_poll, &QTimer::timeout, this, &Places::refresh);
      if (m_realHome)
-@@ -229,10 +292,6 @@ QString Places::bookmarksPath() const {
+@@ -229,10 +429,6 @@ QString Places::bookmarksPath() const {
      return configPath() + "/folio/bookmarks.json";
  }
  
@@ -1495,7 +1730,7 @@ index 5baccd1..c6a957c 100644
  QString Places::hiddenPath() const {
      return configPath() + "/folio/hidden-in-home";
  }
-@@ -334,8 +393,13 @@ void Places::renamed(const QString &from, const QString &to) {
+@@ -334,8 +530,13 @@ void Places::renamed(const QString &from, const QString &to) {
                  entry.localPath = updated;
                  moved = true;
              }
@@ -1510,7 +1745,7 @@ index 5baccd1..c6a957c 100644
          }
      }
      refreshPlaces();
-@@ -343,14 +407,14 @@ void Places::renamed(const QString &from, const QString &to) {
+@@ -343,14 +544,14 @@ void Places::renamed(const QString &from, const QString &to) {
      emit changed();
  }
  
@@ -1528,7 +1763,7 @@ index 5baccd1..c6a957c 100644
          if (!legacy.exists())
              return {};
          if (!legacy.open(QIODevice::ReadOnly)) {
-@@ -406,6 +470,10 @@ QList<FolioBookmark> Places::readBookmarks(bool *ok, bool *fromLegacy) const {
+@@ -406,6 +607,10 @@ QList<FolioBookmark> Places::readBookmarks(bool *ok, bool *fromLegacy) const {
      return bookmarks;
  }
  
@@ -1539,7 +1774,7 @@ index 5baccd1..c6a957c 100644
  bool Places::writeBookmarks(const QList<FolioBookmark> &bookmarks) {
      QDir().mkpath(QFileInfo(bookmarksPath()).absolutePath());
      QSaveFile file(bookmarksPath());
-@@ -418,6 +486,20 @@ bool Places::writeBookmarks(const QList<FolioBookmark> &bookmarks) {
+@@ -418,6 +623,20 @@ bool Places::writeBookmarks(const QList<FolioBookmark> &bookmarks) {
      return file.commit();
  }
  
@@ -1560,7 +1795,7 @@ index 5baccd1..c6a957c 100644
  void Places::refreshPinned() {
      bool readable = false, imported = false;
      QList<FolioBookmark> bookmarks = readBookmarks(&readable, &imported);
-@@ -443,7 +525,11 @@ void Places::refreshPinned() {
+@@ -443,7 +662,11 @@ void Places::refreshPinned() {
          }
          m_bookmarkImportFailureReported = false;
      }
@@ -1573,7 +1808,7 @@ index 5baccd1..c6a957c 100644
  }
  
  bool Places::isPinned(const QString &path) const {
-@@ -459,22 +545,46 @@ QString Places::pin(const QString &path) {
+@@ -459,22 +682,46 @@ QString Places::pin(const QString &path) {
      const QFileInfo info(clean);
      if (!info.isDir())
          return tr("Only folders can be pinned.");
@@ -1623,7 +1858,7 @@ index 5baccd1..c6a957c 100644
  void Places::unpin(const QString &path) {
      const QString clean = QDir::cleanPath(path);
      bool readable = false;
-@@ -493,6 +603,14 @@ void Places::unpin(const QString &path) {
+@@ -493,6 +740,14 @@ void Places::unpin(const QString &path) {
          emit failed(tr("Couldn't save the pin to %1.").arg(bookmarksPath()));
          return;
      }
@@ -1638,7 +1873,7 @@ index 5baccd1..c6a957c 100644
      refreshPinned();
      emit changed();
  }
-@@ -501,8 +619,8 @@ bool Places::movePin(const QString &path, const QString &destination) {
+@@ -501,8 +756,8 @@ bool Places::movePin(const QString &path, const QString &destination) {
      const QString fromPath = QDir::cleanPath(path);
      const QString toPath = QDir::cleanPath(destination);
      auto isPin = [&](const QString &candidate) {
@@ -1649,7 +1884,7 @@ index 5baccd1..c6a957c 100644
      };
      if (fromPath == toPath || !isPin(fromPath) || !isPin(toPath))
          return false;
-@@ -553,6 +671,193 @@ bool Places::movePin(const QString &path, const QString &destination) {
+@@ -553,6 +808,200 @@ bool Places::movePin(const QString &path, const QString &destination) {
      return true;
  }
  
@@ -1658,6 +1893,7 @@ index 5baccd1..c6a957c 100644
 +    for (const auto &row : m_devices)
 +        if (deviceVisible(row.toMap().value("group").toString()))
 +            result << row;
++    if (deviceVisible("external")) result += m_mtp;
 +    return result;
 +}
 +
@@ -1704,13 +1940,19 @@ index 5baccd1..c6a957c 100644
 +        refresh();
 +        return;
 +    }
++    disconnectGvfs(root, smbAddress(root));
++}
++
++void Places::disconnectGvfs(const QString &root, const QString &address) {
++    if (m_releasingRoots.contains(root)) return;
 +    m_releasingRoots.insert(root);
 +    leave(root);
 +    auto *watcher = new QFutureWatcher<QString>(this);
 +    auto running = std::make_shared<QEventLoopLocker>();
-+    connect(watcher, &QFutureWatcherBase::finished, this, [this, watcher, root, running] {
++    connect(watcher, &QFutureWatcherBase::finished, this, [this, watcher, root, running, address] {
 +        const QString error = watcher->result();
 +        watcher->deleteLater();
++        if (address.startsWith("mtp://")) refreshMtp();
 +        m_releasingRoots.remove(root);
 +        refresh();
 +        if (!error.isEmpty()) emit failed(tr("Couldn't unmount %1: %2").arg(root, error));
@@ -1718,7 +1960,7 @@ index 5baccd1..c6a957c 100644
 +    });
 +    // Never force a busy share to disconnect. GVfs owns the whole share,
 +    // even when the bookmark points to a subdirectory.
-+    watcher->setFuture(QtConcurrent::run([address = smbAddress(root)]() -> QString {
++    watcher->setFuture(QtConcurrent::run([address]() -> QString {
 +        QProcess gio;
 +        gio.setStandardInputFile(QProcess::nullDevice());
 +        gio.start("gio", {"mount", "-u", address});
@@ -1843,7 +2085,7 @@ index 5baccd1..c6a957c 100644
  QVariantList Places::physicalDrives(const QList<Mount> &mounts) {
      QVariantList drives;
      QStringList seenDevices;
-@@ -576,6 +881,7 @@ QVariantList Places::physicalDrives(const QList<Mount> &mounts) {
+@@ -576,6 +1025,7 @@ QVariantList Places::physicalDrives(const QList<Mount> &mounts) {
          drives << QVariantMap{{"name", name.isEmpty() ? m.root : name}, {"path", m.root}, {"icon", "drive"},
                                {"release", release}, {"free", m.free}, {"identity", m.identity},
                                {"disk", m.disk}, {"filesystem", m.filesystem}, {"volumeKey", m.volumeKey},
@@ -1851,7 +2093,7 @@ index 5baccd1..c6a957c 100644
                                {"mounts", m.mounts}};
      }
      // Unmounted filesystems follow the mounted ones, deduplicated against
-@@ -591,7 +897,9 @@ QVariantList Places::physicalDrives(const QList<Mount> &mounts) {
+@@ -591,7 +1041,9 @@ QVariantList Places::physicalDrives(const QList<Mount> &mounts) {
          const QString name = m.label.isEmpty() ? QFileInfo(m.device).fileName() : m.label;
          drives << QVariantMap{{"name", name}, {"path", QString()}, {"icon", "drive"}, {"release", QString()},
                                {"free", qint64(-1)}, {"identity", m.identity}, {"disk", m.disk},
@@ -1862,7 +2104,7 @@ index 5baccd1..c6a957c 100644
      }
      return drives;
  }
-@@ -670,6 +978,9 @@ QList<Places::Mount> Places::mountsForDisks(const QList<Disk> &disks, const QLis
+@@ -670,6 +1122,9 @@ QList<Places::Mount> Places::mountsForDisks(const QList<Disk> &disks, const QLis
                  entry.disk = Disks::activityKey(disk);
                  entry.filesystem = volume.block;
                  entry.volumeKey = volumeKeyFor(volume);
@@ -1872,7 +2114,7 @@ index 5baccd1..c6a957c 100644
                  unmounted << entry;
                  continue;
              }
-@@ -707,6 +1018,8 @@ QList<Places::Mount> Places::mountsForDisks(const QList<Disk> &disks, const QLis
+@@ -707,6 +1162,8 @@ QList<Places::Mount> Places::mountsForDisks(const QList<Disk> &disks, const QLis
                  mount.disk = Disks::activityKey(disk);
                  mount.filesystem = volume.block;
                  mount.volumeKey = volumeKeyFor(volume);
@@ -1881,7 +2123,7 @@ index 5baccd1..c6a957c 100644
                  mount.mounts = ejectable ? disk.mounts : volume.mounts;
                  mounts << mount;
                  markHandled(volume.mounts, mount.device);
-@@ -793,7 +1106,9 @@ void Places::refreshDevices() {
+@@ -793,7 +1250,9 @@ void Places::refreshDevices() {
  
  void Places::mountsRead() {
      QList<Mount> mounts = m_mounts.result();
@@ -1892,11 +2134,45 @@ index 5baccd1..c6a957c 100644
      if (devices != m_devices) {
          m_devices = devices;
          emit changed();
+@@ -811,6 +1270,17 @@ void Places::leave(const QString &root) {
+ }
+ 
+ void Places::eject(const QString &path, const QString &expectedIdentity) {
++    if (expectedIdentity.startsWith("mtp://")) {
++        for (const auto &item : std::as_const(m_mtp)) {
++            const auto row = item.toMap();
++            if (!path.isEmpty() && row.value("path") == path && row.value("identity") == expectedIdentity
++                && row.value("release") == "disconnect") {
++                disconnectGvfs(path, row.value("mtp").toString());
++                break;
++            }
++        }
++        return;
++    }
+     QVariantMap drive;
+     for (const QVariant &d : m_devices) {
+         if (d.toMap().value("path").toString() == path) {
+@@ -959,6 +1429,10 @@ void Places::mount(const QString &volume, const QString &expectedIdentity, const
+         return;
+     }
+ 
++    if (volume.startsWith("mtp://")) {
++        mountMtp(volume, expectedIdentity);
++        return;
++    }
+     QVariantMap drive;
+     QString alreadyAt;
+     QString alreadyIdentity;
 diff --git a/src/places.h b/src/places.h
-index f1b9184..3b9d011 100644
+index f1b9184..16f9f97 100644
 --- a/src/places.h
 +++ b/src/places.h
-@@ -39,7 +39,16 @@ public:
+@@ -35,11 +35,21 @@ public:
+     // user-dirs, so renamed or translated folders are found.
+     explicit Places(const QString &home = {}, QObject *parent = nullptr);
+ 
++    static int watchMtp();
+     QString home() const { return m_home; }
      QVariantList places() const { return m_places; }
      QVariantList pinned() const { return m_pinned; }
      QVariantList views() const { return m_views; }
@@ -1914,7 +2190,7 @@ index f1b9184..3b9d011 100644
      QVariantMap mounting() const;
  
      Q_INVOKABLE void refresh();
-@@ -99,6 +108,9 @@ public:
+@@ -99,6 +109,9 @@ public:
          QString filesystem;
          QString volumeKey;
          QStringList mounts;
@@ -1924,7 +2200,20 @@ index f1b9184..3b9d011 100644
      };
      // Combines UDisks disks with mounted filesystem details (free space, type,
      // device path), skipping system and ignored disks/partitions while keeping
-@@ -134,8 +146,8 @@ private:
+@@ -126,6 +139,12 @@ signals:
+ 
+ private:
+     friend class PlacesDisksTests;
++    QVariantList m_mtp;
++    void observeMtp();
++    void refreshMtp();
++    void setMtpRows(const QVariantList &rows);
++    void mountMtp(const QString &uri, const QString &identity);
++    void disconnectGvfs(const QString &root, const QString &address);
+     void refreshPlaces();
+     void refreshDevices();
+     // Every mount and its free space, read off the UI thread: reading them
+@@ -134,8 +153,8 @@ private:
      static QList<Mount> readMounts();
      void mountsRead();
      void refreshPinned();
@@ -1934,7 +2223,7 @@ index f1b9184..3b9d011 100644
      QString configPath() const;
      QString hiddenPath() const;
      QStringList readHidden() const;
-@@ -146,11 +158,15 @@ private:
+@@ -146,11 +165,15 @@ private:
  
      QString m_home;
      bool m_realHome;
@@ -1952,10 +2241,55 @@ index f1b9184..3b9d011 100644
      // Another refresh was asked for while one was reading.
      bool m_rereadMounts = false;
 diff --git a/tests/test_fileops.cpp b/tests/test_fileops.cpp
-index abc42c6..684a4c5 100644
+index abc42c6..5a4e3c1 100644
 --- a/tests/test_fileops.cpp
 +++ b/tests/test_fileops.cpp
-@@ -799,6 +799,10 @@ private slots:
+@@ -2,6 +2,9 @@
+ 
+ #include <QDragLeaveEvent>
+ #include <QWindow>
++#include <QScopeGuard>
++#include <QStandardPaths>
++#include <QTemporaryFile>
+ 
+ #include <QClipboard>
+ #include <QEventLoopLocker>
+@@ -36,6 +39,34 @@ class FileOpsTests : public FolioTestBase {
+     Q_OBJECT
+ 
+ private slots:
++    void liveMtpUpload()
++    {
++        const auto folder = qEnvironmentVariable("FOLIO_TEST_MTP_UPLOAD_DIR");
++        if (folder.isEmpty()) QSKIP("Requires a writable MTP test folder");
++        QVERIFY(folder.startsWith(QStandardPaths::writableLocation(QStandardPaths::RuntimeLocation) + "/gvfs/mtp:"));
++        QTemporaryFile source(QDir::tempPath() + "/folio-test-XXXXXX.txt");
++        QVERIFY(source.open());
++        const QByteArray content(1024 * 1024, 'x');
++        QCOMPARE(source.write(content), content.size());
++        source.close();
++        const auto dest = QDir(folder).filePath(QFileInfo(source.fileName()).fileName());
++        QVERIFY(!QFileInfo::exists(dest));
++        FileOps::Job job;
++        QString error;
++        job.cancelled = true;
++        QVERIFY(!FileOps::copyRecursively(source.fileName(), dest, &error, false, &job));
++        QVERIFY(!QFileInfo::exists(dest));
++        job.cancelled = false;
++        QVERIFY2(FileOps::copyRecursively(source.fileName(), dest, &error, false, &job), qPrintable(error));
++        auto cleanup = qScopeGuard([&] { QFile::remove(dest); });
++        QCOMPARE(job.bytes.load(), content.size());
++        QVERIFY(!FileOps::copyRecursively(source.fileName(), dest, &error, false, &job));
++        QVERIFY(!error.isEmpty());
++        QFile result(dest);
++        QVERIFY(result.open(QIODevice::ReadOnly));
++        QCOMPARE(result.readAll(), content);
++    }
++
+     void foldersRememberTheirOrderAndPassItDown()
+     {
+         QTemporaryDir home;
+@@ -799,6 +830,10 @@ private slots:
              for (const QString &sub : {home + "/.local/state/omarchy/defaults", config,
                                         dataHome + "/applications", dataSys + "/applications", bin})
                  QVERIFY(QDir().mkpath(sub));
@@ -1966,7 +2300,7 @@ index abc42c6..684a4c5 100644
              for (const char *exe : {"tool", "nvim"}) {
                  const QString p = bin + "/" + exe;
                  write(p, "#!/bin/sh\n");
-@@ -896,6 +900,16 @@ private slots:
+@@ -896,6 +931,16 @@ private slots:
  
          // For an unclaimed type with no default, every visible file handler stays.
          QCOMPARE(idsOf(ops.allApps(note, "application/octet-stream")), idsOf(base));
@@ -2015,13 +2349,62 @@ index cc0bd65..7ff879b 100644
          QCOMPARE(Previewer::viewerFor("audio/mpeg", false), QString("audio"));
          QCOMPARE(Previewer::viewerFor("application/pdf", false), QString("pdf"));
 diff --git a/tests/test_places_disks.cpp b/tests/test_places_disks.cpp
-index 9b1aed6..8df9ab8 100644
+index 9b1aed6..f18551d 100644
 --- a/tests/test_places_disks.cpp
 +++ b/tests/test_places_disks.cpp
-@@ -101,6 +101,144 @@ class PlacesDisksTests : public FolioTestBase {
+@@ -101,6 +101,193 @@ class PlacesDisksTests : public FolioTestBase {
      Q_OBJECT
  
  private slots:
++    void mtpLifecycle() {
++        QTemporaryDir home;
++        Places places(home.path());
++        const QString uri = "mtp://test/";
++        const QString path = home.filePath("gvfs/mtp:host=test");
++        QVariantMap row{{"mtp", uri}, {"identity", uri + "#usb"}, {"path", path}, {"group", "external"}};
++        const auto visible = [&] { return places.devices().contains(row); };
++        QSignalSpy leave(&places, &Places::releasing);
++        QSignalSpy mounted(&places, &Places::mounted);
++        places.setMtpRows({row});
++        QVERIFY(visible());
++        places.toggleDeviceGroup("external");
++        QVERIFY(!visible());
++        places.toggleDeviceGroup("external");
++        QVERIFY(visible());
++        places.eject(path, uri + "#stale");
++        QCOMPARE(leave.size(), 0);
++        row["path"] = QString();
++        row["volume"] = uri;
++        places.setMtpRows({row});
++        QCOMPARE(leave.size(), 1);
++        QCOMPARE(leave.first().first().toString(), path);
++        QVERIFY(visible());
++        places.setMtpRows({});
++        QVERIFY(!visible());
++        places.mount(uri, uri + "#usb");
++        QCOMPARE(mounted.size(), 1);
++        QVERIFY(mounted.first().at(1).toString().isEmpty());
++        places.setMtpRows({row});
++        QVERIFY(visible());
++    }
++
++    void liveMtp() {
++        if (!qEnvironmentVariableIsSet("FOLIO_TEST_MTP")) QSKIP("Requires a connected MTP device");
++        QTemporaryDir home;
++        Places places(home.path());
++        places.observeMtp();
++        QTRY_VERIFY(!places.m_mtp.isEmpty() && !places.m_mtp.first().toMap().value("path").toString().isEmpty());
++        const auto row = places.m_mtp.first().toMap();
++        QVERIFY(places.devices().contains(row));
++        QCOMPARE(row.value("release").toString(), QString("disconnect"));
++        QVERIFY(QFileInfo(row.value("path").toString()).isDir());
++        qInfo() << row.value("name").toString();
++        QSignalSpy mounted(&places, &Places::mounted);
++        places.mount(row.value("mtp").toString(), row.value("identity").toString());
++        QTRY_COMPARE(mounted.size(), 1);
++        QCOMPARE(mounted.first().at(1), row.value("path"));
++    }
++
 +    void offlineSmbPins() {
 +        QTemporaryDir home;
 +        QVERIFY(home.isValid());
@@ -2163,7 +2546,7 @@ index 9b1aed6..8df9ab8 100644
      void drivesChangeOnlyWhileNoFilesDo()
      {
          // A drive's change waits for every pane's file work, which may be
-@@ -343,7 +481,7 @@ private slots:
+@@ -343,7 +530,7 @@ private slots:
      void placesPinFoldersAsFolioBookmarks()
      {
          QTemporaryDir home;
@@ -2172,7 +2555,7 @@ index 9b1aed6..8df9ab8 100644
              QDir(home.path()).mkpath(dir);
          const QString bookmarks = home.filePath(".config/gtk-3.0/bookmarks");
          QDir().mkpath(QFileInfo(bookmarks).absolutePath());
-@@ -360,7 +498,13 @@ private slots:
+@@ -360,7 +547,13 @@ private slots:
          QCOMPARE(places.pin(home.filePath("Work/folio")), QString());
          QVERIFY(places.isPinned(home.filePath("Work/folio")));
          QCOMPARE(places.pinned().size(), 2);
@@ -2187,7 +2570,7 @@ index 9b1aed6..8df9ab8 100644
          // Hidden folders in home aren't listed under Home, so they can be
          // pinned.
          QCOMPARE(places.pin(home.filePath(".config")), QString());
-@@ -382,6 +526,38 @@ private slots:
+@@ -382,6 +575,38 @@ private slots:
          QCOMPARE(places.pinned().size(), 1);
      }
  
@@ -2226,7 +2609,7 @@ index 9b1aed6..8df9ab8 100644
      void placesReorderPinsInFolioBookmarks()
      {
          QTemporaryDir home;
-@@ -840,6 +1016,7 @@ private slots:
+@@ -840,6 +1065,7 @@ private slots:
          sidebar->setProperty("cursor", pinnedAt);
          for (const bool down : {true, false}) {
              QTest::keyClick(window, Qt::Key_Return, Qt::AltModifier);
@@ -2234,7 +2617,7 @@ index 9b1aed6..8df9ab8 100644
              QTest::keyClick(window, Qt::Key_Down);
              QTest::keyClick(window, Qt::Key_Down);
              QTest::keyClick(window, Qt::Key_Return);
-@@ -3831,7 +4008,7 @@ private slots:
+@@ -3831,7 +4057,7 @@ private slots:
          QVERIFY(root->property("driveAtCalls").toStringList().isEmpty());
  
          const int menuCount = driveMenu->property("count").toInt();
@@ -2243,7 +2626,7 @@ index 9b1aed6..8df9ab8 100644
          auto menuItem = [&](int index) -> QQuickItem * {
              QQuickItem *item = nullptr;
              QMetaObject::invokeMethod(driveMenu, "itemAt", Q_RETURN_ARG(QQuickItem *, item), Q_ARG(int, index));
-@@ -3839,8 +4016,10 @@ private slots:
+@@ -3839,8 +4065,10 @@ private slots:
          };
          QQuickItem *mountItem = menuItem(0);
          QQuickItem *releaseItem = menuItem(1);

@@ -12,6 +12,8 @@ from .components import (ABSENT, CONFIG, FEATURES, HOME, HYPR, LOGIN, OK, PLUGIN
                         PLUGINS_BY_KEY, STATE, status)
 
 UNIT = "kuraeow-reminders.service"
+MTP = "omatweaks-mtp.service"
+MTP_PATH = Path(os.getenv("XDG_CONFIG_HOME") or CONFIG) / "systemd/user" / MTP
 REMIND = HOME / ".local/state/kuraeow.reminders"
 
 
@@ -32,7 +34,7 @@ def targets(keys):
     if "folio" in keys:
         paths.extend([HOME / ".local/lib/omatweaks/folio-login.py", HOME / ".local/bin/folio", HOME / ".local/share/applications/folio.desktop",
                       Path(os.environ.get("XDG_DATA_HOME") or HOME / ".local/share") / "dbus-1/services/org.freedesktop.FileManager1.service",
-                      LOGIN, STATE / "folio/installed.sha256", STATE / "folio/installed.patch"])
+                      LOGIN, MTP_PATH, STATE / "folio/installed.sha256", STATE / "folio/installed.patch"])
     if "reminders" in keys:
         paths.extend([HOME / ".local/lib/kuraeow.reminders/remind.py", CONFIG / "systemd/user" / UNIT,
                       REMIND / "indicators.json"])
@@ -93,6 +95,7 @@ def run(steps, features):
             raise RuntimeError(tr(f"Review this path manually — {path}", f"Нужна ручная проверка пути {path}"))
         if path.exists():
             copy(path, backup / path.relative_to(HOME))
+    mtp_enabled = "folio" in keys and MTP_PATH.exists() and not subprocess.call(["systemctl", "--user", "is-enabled", "--quiet", MTP])
     enabled = service and not subprocess.call(["systemctl", "--user", "is-enabled", "--quiet", UNIT])
     runtime = Path(os.environ["XDG_RUNTIME_DIR"]) / "omarchy-reminders" if service else None
     linked = service and runtime.is_symlink()
@@ -119,6 +122,8 @@ def run(steps, features):
                     detach_queue()
                 except (OSError, subprocess.CalledProcessError) as error:
                     print(tr("Check the reminder queue", "Проверьте очередь напоминаний"), error)
+            if "folio" in keys and not mtp_enabled and MTP_PATH.exists() and not (backup / MTP_PATH.relative_to(HOME)).exists():
+                subprocess.run(["systemctl", "--user", "disable", "--now", MTP], stderr=log)
             for path in reversed(paths):
                 saved = backup / path.relative_to(HOME)
                 if path.exists() or path.is_symlink():
@@ -132,6 +137,10 @@ def run(steps, features):
                 if enabled:
                     execute("systemctl", "--user", "enable", "--now", UNIT)
             if "folio" in keys:
+                execute("systemctl", "--user", "daemon-reload")
+                if mtp_enabled:
+                    execute("systemctl", "--user", "enable", MTP)
+                    execute("systemctl", "--user", "restart", MTP)
                 execute("update-desktop-database", HOME / ".local/share/applications")
             execute("hyprctl", "reload")
             execute("hyprctl", "configerrors")

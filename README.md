@@ -117,6 +117,8 @@ Folio imports existing GTK bookmarks on first use and stores later changes in `~
 
 For an internal drive, right-click its partition and choose **Mount at login**. Confirm the system prompt once to grant your active local account permission to mount that filesystem from any application. The UDisks rule matches both the filesystem UUID and the drive serial number or WWN. Login never asks for a password. Disabling the option or uninstalling the tweak requests authorization to remove the rule. If you enabled this option before the rule was introduced, turn it off and back on once.
 
+MTP devices such as phones and consoles appear under **Devices** with `gvfs-mtp` installed. The user service `omatweaks-mtp.service` connects devices marked for automatic mounting even when Folio is closed. Choose **Disconnect** to unmount without unplugging. Click the dimmed row to reconnect.
+
 Pinned SMB folders stay visible when disconnected. Click a dimmed folder to reconnect through GVfs. Right-click a connected pin and choose **Disconnect** to unmount the entire share without removing the pin. **Mount at login** is on by default for SMB pins. Uncheck it to connect manually. Automatic connections use saved credentials and require GVfs SMB support (`gvfs-smb`).
 
 From the checkout, run `./tweaks/folio/folio.sh --check-upstream` to compare the version pinned here with the latest stable Folio tag. This only reads tags from GitHub. Once OmaTweaks supports a newer version, run `omatweaks update` to rebuild it locally.
